@@ -153,7 +153,7 @@ const mcpTools = [
         <p v-if="addressMessage || addressChanged" class="field-hint" :class="{ 'address-error': addressError }" role="status">{{ addressMessage || '保存后更新下方示例。' }}</p>
       </form>
 
-      <div class="protocol-tabs" role="group" aria-label="接口类型">
+      <div class="segmented protocol-tabs" role="group" aria-label="接口类型">
         <button type="button" aria-controls="http-api-examples" :aria-pressed="protocol === 'http'" @click="protocol = 'http'">HTTP API</button>
         <button type="button" aria-controls="mcp-examples" :aria-pressed="protocol === 'mcp'" @click="protocol = 'mcp'">MCP</button>
       </div>
@@ -161,7 +161,7 @@ const mcpTools = [
       <section v-show="protocol === 'http'" id="http-api-examples" class="route-list" aria-label="HTTP API">
         <details v-for="endpoint in httpEndpoints" :key="`${endpoint.method} ${endpoint.path}`" class="integration-route" :open="endpoint.path === '/api/v1/health'">
           <summary>
-            <code class="route-method">{{ endpoint.method }}</code>
+            <code class="route-method" :class="`route-method-${endpoint.method.toLowerCase()}`">{{ endpoint.method }}</code>
             <code class="route-path">{{ endpoint.path }}</code>
             <span class="field-hint route-title">{{ endpoint.title }}</span>
           </summary>
@@ -207,30 +207,29 @@ const mcpTools = [
 <style scoped>
 .integration-settings { display: grid; gap: 12px; min-width: 0; }
 .address-row { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 8px; }
-.address-row input { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; }
+.address-row input { font-family: var(--font-mono); font-size: .875rem; }
 .address-row button { white-space: nowrap; }
 .address-loading, .mcp-address { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
 .address-loading button, .mcp-address button { flex-shrink: 0; }
-.address-error { color: #fda4af; }
-.mcp-address code, .route-path { overflow-wrap: anywhere; }
-.protocol-tabs { display: flex; gap: 4px; width: fit-content; padding: 3px; border: 1px solid #334155; border-radius: 10px; background: #0f172a; }
-.protocol-tabs button { padding: 7px 12px; color: #94a3b8; background: transparent; font-size: .82rem; }
-.protocol-tabs button[aria-pressed='true'] { color: #e2e8f0; background: #334155; }
+.address-error { color: #fca5a5; }
+.mcp-address code { color: var(--text); font-size: .875rem; overflow-wrap: anywhere; }
+.protocol-tabs { width: fit-content; }
 .route-list { display: grid; gap: 8px; min-width: 0; }
-.integration-route { min-width: 0; border: 1px solid #334155; border-radius: 10px; }
-.integration-route summary { display: grid; grid-template-columns: 42px minmax(0, 1fr) auto 10px; align-items: center; gap: 4px 8px; padding: 10px 12px; list-style: none; cursor: pointer; }
+.integration-route { min-width: 0; border: 1px solid var(--border); border-radius: 12px; background: rgb(11 19 34 / .45); transition: border-color .15s ease; }
+.integration-route[open] { border-color: var(--border-strong); }
+.integration-route summary { display: grid; grid-template-columns: 52px minmax(0, 1fr) auto; align-items: center; gap: 4px 10px; padding: 10px 12px; border-radius: 11px; list-style: none; cursor: pointer; }
+.integration-route summary:hover { background: rgb(255 255 255 / .025); }
 .integration-route summary::-webkit-details-marker { display: none; }
-.integration-route summary::after { content: ''; width: 6px; height: 6px; border-right: 1.5px solid #94a3b8; border-bottom: 1.5px solid #94a3b8; transform: rotate(-45deg); }
-.integration-route[open] summary::after { transform: rotate(45deg); }
-.route-method { color: #7dd3fc; font-size: .75rem; font-weight: 650; }
-.route-path { font-size: .82rem; }
-.route-body { display: grid; gap: 8px; min-width: 0; padding: 0 12px 12px; }
-.mcp-tool summary { grid-template-columns: minmax(0, 1fr) auto 10px; }
-.caddy-guide summary { grid-template-columns: minmax(0, 1fr) 10px; font-size: .85rem; }
+.route-method { justify-self: start; padding: 1px 6px; border-radius: 6px; font-size: .6875rem; font-weight: 700; letter-spacing: .04em; }
+.route-method-get { color: #86efac; background: rgb(34 197 94 / .12); }
+.route-method-post { color: #7dd3fc; background: rgb(56 189 248 / .12); }
+.route-path { color: var(--text); font-size: .8125rem; overflow-wrap: anywhere; }
+.route-body { display: grid; gap: 10px; min-width: 0; padding: 2px 12px 12px; }
+.mcp-tool summary { grid-template-columns: minmax(0, 1fr) auto; }
+.caddy-guide summary { display: block; color: var(--text); font-size: .875rem; font-weight: 600; }
 @media (max-width: 560px) {
-  .integration-route:not(.mcp-tool, .caddy-guide) summary { grid-template-columns: 36px minmax(0, 1fr) 10px; }
-  .mcp-tool summary { grid-template-columns: minmax(0, 1fr) 10px; }
-  .integration-route:not(.caddy-guide) summary::after { grid-column: -2; grid-row: 1 / span 2; }
+  .integration-route:not(.mcp-tool, .caddy-guide) summary { grid-template-columns: 48px minmax(0, 1fr); }
+  .mcp-tool summary { grid-template-columns: minmax(0, 1fr); }
   .route-title { grid-column: 2; grid-row: 2; }
   .mcp-tool .route-title { grid-column: 1; }
 }

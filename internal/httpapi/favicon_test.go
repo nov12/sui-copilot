@@ -24,7 +24,7 @@ func TestPageFavicons(t *testing.T) {
 	if page.Code != http.StatusOK {
 		t.Fatalf("index status=%d", page.Code)
 	}
-	for _, path := range []string{"/favicon.ico", "/favicon.svg"} {
+	for _, path := range []string{"/favicon.ico", "/favicon.svg", "/apple-touch-icon.png"} {
 		t.Run(path, func(t *testing.T) {
 			if !strings.Contains(page.Body.String(), `href="`+path+`"`) {
 				t.Fatalf("page does not reference %s", path)
@@ -35,7 +35,8 @@ func TestPageFavicons(t *testing.T) {
 				t.Fatalf("icon status=%d body=%s", response.Code, response.Body.String())
 			}
 			contentType := response.Header().Get("Content-Type")
-			if path == "/favicon.svg" {
+			switch path {
+			case "/favicon.svg":
 				if contentType != "image/svg+xml" {
 					t.Fatalf("SVG content type=%q", contentType)
 				}
@@ -46,12 +47,19 @@ func TestPageFavicons(t *testing.T) {
 				if icon.XMLName.Local != "svg" || icon.XMLName.Space != "http://www.w3.org/2000/svg" {
 					t.Fatalf("invalid SVG root: %+v", icon.XMLName)
 				}
-			} else {
+			case "/favicon.ico":
 				if contentType != "image/vnd.microsoft.icon" && contentType != "image/x-icon" {
 					t.Fatalf("ICO content type=%q", contentType)
 				}
 				if !bytes.HasPrefix(response.Body.Bytes(), []byte{0, 0, 1, 0}) {
 					t.Fatal("response is not an ICO image")
+				}
+			default:
+				if contentType != "image/png" {
+					t.Fatalf("PNG content type=%q", contentType)
+				}
+				if !bytes.HasPrefix(response.Body.Bytes(), []byte("\x89PNG\r\n\x1a\n")) {
+					t.Fatal("response is not a PNG image")
 				}
 			}
 			head := httptest.NewRecorder()

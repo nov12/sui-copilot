@@ -1,11 +1,16 @@
 <script setup lang="ts">
-import { computed, onMounted, onUnmounted, reactive, ref, watch } from 'vue'
+import { computed, nextTick, onMounted, onUnmounted, reactive, ref, watch, type Directive } from 'vue'
 import { ApiError, api, type BookOption, type CategoryOption, type Draft, type Entry, type ModelOption, type SecretStatus, type Settings, type SuiLoginResult, type SubmitPreview, type SubmitPreviewResult, type SyncedMetadata, type UpdateStatus } from './api'
 import IntegrationSettings from './IntegrationSettings.vue'
+import LedgerMetadata from './LedgerMetadata.vue'
 import SuiLoginDialog from './SuiLoginDialog.vue'
 import { copyTextToClipboard } from './clipboard'
+import { formatAmount, formatBrowserDateTime, formatEntryTime, isLeafCategory } from './display'
+
+type MessageKind = 'success' | 'info' | 'error'
 
 const text = ref('')
+const composerInput = ref<HTMLTextAreaElement | null>(null)
 const entries = ref<Entry[]>([])
 const manualOnly = ref(false)
 const selected = ref<Entry | null>(null)
@@ -14,6 +19,7 @@ const draft = ref<Draft | null>(null)
 const busy = ref(false)
 const refreshBusy = ref(false)
 const message = ref('')
+const messageKind = ref<MessageKind>('info')
 const settingsOpen = ref(false)
 const settingsTab = ref<'general' | 'integrations'>('general')
 const settingsBusy = ref(false)
@@ -25,8 +31,6 @@ const basePrompt = ref('')
 const basePromptOpen = ref(false)
 const basePromptBusy = ref(false)
 const basePromptMessage = ref('')
-const settingsMetadataExpanded = ref(false)
-const pageMetadataExpanded = ref(false)
 const debugEnabled = ref(false)
 const appVersion = ref('读取中…')
 const updateChecking = ref(false)
@@ -83,6 +87,7 @@ let suiLoginGeneration = 0
 let entriesLoaded = false
 let refreshTimer: number | undefined
 let floatingFeedbackTimer: number | undefined
+let messageTimer: number | undefined
 let updateStatusTimer: number | undefined
 let updateInstallTimer: number | undefined
 let updateMonitorStopped = false
@@ -136,12 +141,25 @@ function canEditEntryState(state: string): boolean {
   return !['queued', 'processing', 'committing', 'committed', 'uncertain'].includes(state)
 }
 
-type CategoryGroup = { parent: CategoryOption; children: CategoryOption[] }
-
 const selectedState = computed(() => selected.value?.state ?? '')
 const selectedStateLabel = computed(() => selected.value ? entryStateLabel(selected.value) : stateLabel(selectedState.value))
 const interruptLabel = computed(() => selected.value?.bookId ? '中断校验' : '中断解析')
-const visibleEntries = computed(() => manualOnly.value ? entries.value.filter(entry => ['pending_submission', 'needs_confirmation', 'rejected', 'uncertain'].includes(entry.state)) : entries.value)
+const manualStates: string[] = ['pending_submission', 'needs_confirmation', 'rejected', 'uncertain']
+const visibleEntries = computed(() => manualOnly.value ? entries.value.filter(entry => manualStates.includes(entry.state)) : entries.value)
+const pendingCount = computed(() => entries.value.filter(entry => manualStates.includes(entry.state)).length)
+const entryRows = computed(() => visibleEntries.value.map(entry => {
+  const parsed = parseDraft(entry.draftJson)
+  return {
+    entry,
+    amount: formatAmount(parsed.amount),
+    income: parsed.type === 'income',
+    category: typeof parsed.categoryName === 'string' ? parsed.categoryName.split('/').pop()?.trim() ?? '' : '',
+    time: formatEntryTime(entry.createdAt),
+  }
+}))
+const canEditOriginal = computed(() => Boolean(selected.value && !selected.value.bookId && canEditEntryState(selected.value.state)))
+const selectedMeta = computed(() => selected.value ? [entrySourceLabel(selected.value), formatEntryTime(selected.value.createdAt)].filter(Boolean).join(' · ') : '')
+const submitShortcut = /Mac|iPhone|iPad|iPod/.test(navigator.userAgent) ? '⌘' : 'Ctrl'
 const editing = computed(() => editingEntry.value !== null)
 const modelMatches = computed(() => {
   const query = modelQuery.value.trim().toLocaleLowerCase()
@@ -158,8 +176,16 @@ const ledgerReady = computed(() => {
   const bookName = settingsForm.sui_book_name.trim()
   return Boolean(metadata && bookName && metadata.currentBook.name.trim() === bookName)
 })
-const expenseCategoryGroups = computed(() => buildCategoryGroups(syncedMetadata.value?.categories.expense ?? []))
-const incomeCategoryGroups = computed(() => buildCategoryGroups(syncedMetadata.value?.categories.income ?? []))
+const composerHint = computed(() => {
+  if (editing.value) return `正在修改记录 #${editingEntry.value?.id}；提交后会重新进入后台解析`
+  if (ledgerReady.value) return `提交后先保存为待解析，后台按“${syncedMetadata.value?.currentBook.name}”的账本资料处理`
+  return '提交后会先保存为待解析；后台解析需要当前账簿分类资料'
+})
+const suiSessionTone = computed(() => {
+  const state = suiSessionState.value
+  if (suiSessionChecking.value || state === 'checking' || state === 'unavailable') return 'muted'
+  return state === 'authenticated' ? 'success' : 'warning'
+})
 const categoryOptions = computed(() => {
   if (!draft.value || !syncedMetadata.value) return []
   const items = draft.value.type === 'income' ? syncedMetadata.value.categories.income : syncedMetadata.value.categories.expense
@@ -188,55 +214,42 @@ watch(draft, () => {
   submitPreviewResult.value = null
   submitPreviewHeaders.value = ''
 }, { deep: true })
-const pad2 = (value: number) => String(value).padStart(2, '0')
-
-function isLeafCategory(item: CategoryOption): boolean {
-  return item.isLeaf === true || item.level === 2 || Boolean(item.parentId)
-}
-
-function buildCategoryGroups(items: CategoryOption[]): CategoryGroup[] {
-  const groups: CategoryGroup[] = []
-  const groupsByID = new Map<string, CategoryGroup>()
-  for (const item of items) {
-    if (item.parentId) continue
-    const group = { parent: item, children: [] }
-    groups.push(group)
-    groupsByID.set(item.id, group)
-  }
-  for (const item of items) {
-    if (!item.parentId) continue
-    let group = groupsByID.get(item.parentId)
-    if (!group) {
-      group = { parent: { id: item.parentId, name: item.parentName || '未命名一级分类', level: 1, isLeaf: false }, children: [] }
-      groups.push(group)
-      groupsByID.set(item.parentId, group)
-    }
-    group.children.push(item)
-  }
-  return groups
-}
 
 function categoryLabel(item: CategoryOption): string {
   return item.parentName ? `${item.parentName} / ${item.name}` : item.name
 }
 
-function formatBrowserDateTime(value: string): string {
-  const date = new Date(value)
-  if (Number.isNaN(date.getTime())) return value
-  const year = date.getFullYear()
-  const month = pad2(date.getMonth() + 1)
-  const day = pad2(date.getDate())
-  const hour = pad2(date.getHours())
-  const minute = pad2(date.getMinutes())
-  const second = pad2(date.getSeconds())
-  const offsetMinutes = -date.getTimezoneOffset()
-  const sign = offsetMinutes >= 0 ? '+' : '-'
-  const totalMinutes = Math.abs(offsetMinutes)
-  const offsetHour = Math.trunc(totalMinutes / 60)
-  const offsetMinute = totalMinutes % 60
-  const timezoneLabel = offsetMinute === 0 ? `GMT${sign}${offsetHour}` : `GMT${sign}${offsetHour}:${pad2(offsetMinute)}`
-  return `${year}/${month}/${day} ${hour}:${minute}:${second} ${timezoneLabel}`
+// List rows only summarize drafts, so unreadable JSON simply shows no summary.
+function parseDraft(draftJson: string): Partial<Draft> {
+  try {
+    const parsed: unknown = JSON.parse(draftJson)
+    return parsed && typeof parsed === 'object' ? parsed as Partial<Draft> : {}
+  } catch {
+    return {}
+  }
 }
+
+const sourceLabels: Record<string, string> = { web: '网页', 'ios-shortcut': '快捷指令', structured: '接口' }
+
+function entrySourceLabel(entry: Entry): string {
+  return `来自${sourceLabels[entry.source] ?? entry.source}`
+}
+
+// Errors stay until dismissed or replaced; other results fade after a short read.
+function notify(kind: MessageKind, text: string) {
+  window.clearTimeout(messageTimer)
+  messageKind.value = kind
+  message.value = text
+  if (kind !== 'error') messageTimer = window.setTimeout(clearMessage, 6000)
+}
+
+function clearMessage() {
+  window.clearTimeout(messageTimer)
+  message.value = ''
+}
+
+// Moves keyboard focus into a dialog when it opens.
+const vFocus: Directive<HTMLElement> = { mounted: element => element.focus() }
 
 function openSettings() {
   settingsTab.value = 'general'
@@ -337,7 +350,7 @@ async function refreshAndReconcile() {
   try {
     await refresh()
     if (!entries.value.some(entry => entry.state === 'uncertain')) {
-      message.value = ''
+      clearMessage()
       showFloatingFeedback('记录列表已刷新。')
       return
     }
@@ -349,9 +362,9 @@ async function refreshAndReconcile() {
       details.push(`${result.errors} 条暂时无法核对`)
       void checkSuiSession()
     }
-    message.value = `${details.join('，')}。`
+    notify(result.errors ? 'error' : 'success', `${details.join('，')}。`)
   } catch (error) {
-    message.value = error instanceof Error ? error.message : '刷新或核对记录失败'
+    notify('error', error instanceof Error ? error.message : '刷新或核对记录失败')
   } finally { refreshBusy.value = false }
 }
 
@@ -597,14 +610,6 @@ async function toggleBasePrompt() {
   } finally { basePromptBusy.value = false }
 }
 
-function toggleSettingsMetadataExpanded() {
-  settingsMetadataExpanded.value = !settingsMetadataExpanded.value
-}
-
-function togglePageMetadataExpanded() {
-  pageMetadataExpanded.value = !pageMetadataExpanded.value
-}
-
 function chooseModel(model: ModelOption) {
   settingsForm.llm_model = model.id
   modelPickerActive.value = false
@@ -695,7 +700,7 @@ async function submit() {
   const inputText = text.value.trim()
   if (!inputText || busy.value) return
   busy.value = true
-  message.value = ''
+  clearMessage()
   try {
     const target = editingEntry.value
     const result = target ? await api.reparse(target, inputText) : await api.ingest(inputText)
@@ -706,11 +711,11 @@ async function submit() {
     const successMessage = target ? `记录 #${target.id} 已提交重新解析，当前为待解析状态` : '记录已提交，当前为待解析状态；后台会自动解析并记账'
     try {
       await refresh()
-      message.value = `${successMessage}。记录列表已刷新。`
+      notify('success', `${successMessage}。`)
     } catch {
-    message.value = `${successMessage}，但记录列表刷新失败，页面会继续自动重试。`
+      notify('info', `${successMessage}，但记录列表刷新失败，页面会继续自动重试。`)
     }
-  } catch (error) { message.value = error instanceof Error ? error.message : '提交失败' } finally { busy.value = false }
+  } catch (error) { notify('error', error instanceof Error ? error.message : '提交失败') } finally { busy.value = false }
 }
 
 async function editEntry(entry: Entry) {
@@ -720,19 +725,30 @@ async function editEntry(entry: Entry) {
   }
   if (!canEditEntryState(entry.state)) {
     const copied = await copyTextToClipboard(entry.inputText)
-    message.value = copied ? '当前流程不可覆盖；已将草稿复制到剪贴板。' : '当前流程不可覆盖；复制草稿失败，请手动新建一笔。'
+    if (copied) notify('info', '当前流程不可覆盖；已将草稿复制到剪贴板。')
+    else notify('error', '当前流程不可覆盖；复制草稿失败，请手动新建一笔。')
     return
   }
   editingEntry.value = entry
   text.value = entry.inputText
-  message.value = `已载入记录 #${entry.id}，修改后点击“提交”将重新进入后台解析。`
+  notify('info', `已载入记录 #${entry.id}，修改后点击“提交”将重新进入后台解析。`)
   window.scrollTo({ top: 0, behavior: 'smooth' })
+  await nextTick()
+  composerInput.value?.focus({ preventScroll: true })
+}
+
+function editSelectedText() {
+  const entry = selected.value
+  if (!entry) return
+  // The mobile editor covers the composer, so return to it before loading the text.
+  if (isMobileViewport()) closeEntryDetail()
+  void editEntry(entry)
 }
 
 function exitEdit() {
   editingEntry.value = null
   text.value = ''
-  message.value = ''
+  clearMessage()
 }
 
 function openEntry(entry: Entry) {
@@ -792,21 +808,21 @@ async function saveDraft() {
     closeEntryDetail()
     try {
       await refresh()
-      message.value = `记录 #${result.entry.id} 的草稿已保存`
+      notify('success', `记录 #${result.entry.id} 的草稿已保存`)
     } catch {
-      message.value = `记录 #${result.entry.id} 的草稿已保存，但记录列表刷新失败，页面会继续自动重试。`
+      notify('info', `记录 #${result.entry.id} 的草稿已保存，但记录列表刷新失败，页面会继续自动重试。`)
     }
-  } catch (error) { message.value = error instanceof Error ? error.message : '保存失败' } finally { busy.value = false }
+  } catch (error) { notify('error', error instanceof Error ? error.message : '保存失败') } finally { busy.value = false }
 }
 
 async function saveAndConfirm() {
   if (!selected.value || !draft.value || busy.value) return
   if (debugEnabled.value) {
-    message.value = 'Debug 模式下请先保存草稿并点击“提交预览”，确认参数后再继续。'
+    notify('info', 'Debug 模式下请先保存草稿并点击“提交预览”，确认参数后再继续。')
     return
   }
   if (!requiredFieldsReady.value) {
-    message.value = '处理前必须填写时间、金额、分类和账户；其他字段可以留空。'
+    notify('error', '处理前必须填写时间、金额、分类和账户；其他字段可以留空。')
     return
   }
   busy.value = true
@@ -836,7 +852,7 @@ async function saveAndConfirm() {
     closeEntryDetail()
     detailClosing.value = false
     submitFeedbackState.value = 'idle'
-    message.value = `已入账${result.result?.id ? `（随手记记录 ${result.result.id}）` : ''}`
+    notify('success', `已入账${result.result?.id ? `（随手记记录 ${result.result.id}）` : ''}`)
   } catch (error) {
     submitFeedbackState.value = 'error'
     detailClosing.value = false
@@ -847,13 +863,13 @@ async function saveAndConfirm() {
 async function reparse() {
   if (!selected.value) return
   busy.value = true
-  message.value = ''
+  clearMessage()
   try {
     const result = await api.reparse(selected.value)
     openEntry(result.entry)
     await refresh()
-    message.value = '已按当前账簿资料和解析提示重新生成草稿，请核对后确认。'
-  } catch (error) { message.value = error instanceof Error ? error.message : '重新解析失败' } finally { busy.value = false }
+    notify('success', '已按当前账簿资料和解析提示重新生成草稿，请核对后确认。')
+  } catch (error) { notify('error', error instanceof Error ? error.message : '重新解析失败') } finally { busy.value = false }
 }
 
 async function interruptProcessing() {
@@ -879,17 +895,17 @@ function closeResolve() {
 async function confirmResolve() {
   if (!selected.value || selectedState.value !== 'uncertain' || resolveBusy.value) return
   resolveBusy.value = true
-  message.value = ''
+  clearMessage()
   try {
     const result = await api.resolve(selected.value, resolveResult.value, resolveNote.value.trim())
     resolveOpen.value = false
     openEntry(result.entry)
     await refresh()
-    message.value = result.entry.state === 'committed'
+    notify('success', result.entry.state === 'committed'
       ? `记录 #${result.entry.id} 已人工确认入账`
-      : `记录 #${result.entry.id} 已人工确认未入账（请勿在随手记中重记）`
+      : `记录 #${result.entry.id} 已人工确认未入账（请勿在随手记中重记）`)
   } catch (error) {
-    message.value = error instanceof Error ? error.message : '人工处理失败'
+    notify('error', error instanceof Error ? error.message : '人工处理失败')
   } finally { resolveBusy.value = false }
 }
 
@@ -897,28 +913,28 @@ async function confirmInterruptProcessing() {
   if (!selected.value || selectedState.value !== 'processing' || busy.value) return
   interruptConfirmOpen.value = false
   busy.value = true
-  message.value = ''
+  clearMessage()
   try {
     const result = await api.interrupt(selected.value)
     openEntry(result.entry)
     await refresh()
-    message.value = `记录 #${result.entry.id} ${result.entry.errorMessage ?? '已中断处理'}。`
-  } catch (error) { message.value = error instanceof Error ? error.message : '中断处理失败' } finally { busy.value = false }
+    notify('success', `记录 #${result.entry.id} ${result.entry.errorMessage ?? '已中断处理'}。`)
+  } catch (error) { notify('error', error instanceof Error ? error.message : '中断处理失败') } finally { busy.value = false }
 }
 
 async function previewSubmit() {
   if (!selected.value || !debugEnabled.value) return
   const generation = suiLoginGeneration
   submitPreviewBusy.value = true
-  message.value = ''
+  clearMessage()
   try {
     const preview = await api.submitPreview(selected.value)
     if (generation !== suiLoginGeneration) return
     submitPreviewData.value = preview
     submitPreviewHeaders.value = JSON.stringify(preview.headers, null, 2)
     submitPreviewResult.value = null
-    message.value = '提交预览已生成；当前为 debug 模式，尚未提交。'
-  } catch (error) { message.value = error instanceof Error ? error.message : '生成提交预览失败' } finally { submitPreviewBusy.value = false }
+    notify('info', '提交预览已生成；当前为 debug 模式，尚未提交。')
+  } catch (error) { notify('error', error instanceof Error ? error.message : '生成提交预览失败') } finally { submitPreviewBusy.value = false }
 }
 
 function closeSubmitPreview() {
@@ -935,18 +951,19 @@ async function executeSubmitPreview() {
     if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) throw new Error('headers 必须是 JSON 对象')
     headers = Object.fromEntries(Object.entries(parsed).map(([key, value]) => [key, String(value)]))
   } catch (error) {
-    message.value = error instanceof Error ? error.message : 'headers 格式不正确'
+    notify('error', error instanceof Error ? error.message : 'headers 格式不正确')
     return
   }
   submitPreviewBusy.value = true
-  message.value = ''
+  clearMessage()
   try {
     submitPreviewResult.value = await api.executeSubmitPreview(selected.value, { ...submitPreviewData.value, headers })
-    message.value = submitPreviewResult.value.statusCode >= 200 && submitPreviewResult.value.statusCode < 300 ? '随手记已返回成功响应。' : '随手记返回失败响应，详情见提交预览。'
+    const succeeded = submitPreviewResult.value.statusCode >= 200 && submitPreviewResult.value.statusCode < 300
+    notify(succeeded ? 'success' : 'error', succeeded ? '随手记已返回成功响应。' : '随手记返回失败响应，详情见提交预览。')
   } catch (error) {
     noteSuiSessionError(error)
     if (error instanceof ApiError && error.code === 'stale_preview') closeSubmitPreview()
-    message.value = error instanceof Error ? error.message : '提交请求失败'
+    notify('error', error instanceof Error ? error.message : '提交请求失败')
   } finally { submitPreviewBusy.value = false }
 }
 
@@ -974,8 +991,28 @@ async function confirmDeleteEntry() {
     editingEntry.value = null
     text.value = ''
     await refresh()
-    message.value = '记录已删除'
-  } catch (error) { message.value = error instanceof Error ? error.message : '删除失败' } finally { busy.value = false }
+    notify('success', '记录已删除')
+  } catch (error) { notify('error', error instanceof Error ? error.message : '删除失败') } finally { busy.value = false }
+}
+
+// Escape closes the model suggestions before it can close the settings dialog.
+function dismissModelSearch(event: KeyboardEvent) {
+  if (!modelPickerActive.value || !(event.target instanceof HTMLInputElement)) return
+  event.preventDefault()
+  event.target.blur()
+}
+
+// Escape closes the topmost dialog through the same guarded handlers as its buttons.
+// The record editor is excluded because closing it discards unsaved draft changes.
+function handleKeydown(event: KeyboardEvent) {
+  if (event.key !== 'Escape' || event.isComposing || event.defaultPrevented || suiLoginOpen.value) return
+  if (deleteConfirmOpen.value) closeDeleteConfirm()
+  else if (resolveOpen.value) closeResolve()
+  else if (interruptConfirmOpen.value) closeInterruptConfirm()
+  else if (debugEnabled.value && submitPreviewData.value) closeSubmitPreview()
+  else if (settingsOpen.value) settingsOpen.value = false
+  else return
+  event.preventDefault()
 }
 
 onMounted(async () => {
@@ -983,11 +1020,12 @@ onMounted(async () => {
   void loadUpdateStatus()
   updateStatusTimer = window.setInterval(() => { void loadUpdateStatus() }, 60_000)
   document.addEventListener('visibilitychange', loadUpdateStatus)
+  document.addEventListener('keydown', handleKeydown)
   try {
     await Promise.all([refresh(), loadSettings(), loadBooks(), loadModels(), loadDebugStatus(), loadVersion()])
     await loadMetadata()
   } catch (error) {
-    message.value = error instanceof Error ? error.message : '加载失败'
+    notify('error', error instanceof Error ? error.message : '加载失败')
   } finally {
     startRefreshTimer()
   }
@@ -997,9 +1035,11 @@ onUnmounted(() => {
   updateMonitorStopped = true
   stopRefreshTimer()
   window.clearTimeout(floatingFeedbackTimer)
+  window.clearTimeout(messageTimer)
   window.clearInterval(updateStatusTimer)
   window.clearTimeout(updateInstallTimer)
   document.removeEventListener('visibilitychange', loadUpdateStatus)
+  document.removeEventListener('keydown', handleKeydown)
 })
 </script>
 
@@ -1007,7 +1047,7 @@ onUnmounted(() => {
   <div v-if="availableUpdate" class="update-topline" role="status" aria-live="polite">
     <div class="update-topline-content">
       <span>发现新版本 {{ availableUpdate.version }}，<a :href="availableUpdate.url" target="_blank" rel="noopener noreferrer">查看更新详情</a></span>
-      <button type="button" class="update-now" :disabled="updateInstalling || !latestUpdateStatus?.canAutoUpdate" :aria-busy="updateInstalling" @click="installUpdate">{{ updateInstalling ? '正在更新，请稍候…' : '立即更新' }}</button>
+      <button type="button" class="update-now compact-action" :disabled="updateInstalling || !latestUpdateStatus?.canAutoUpdate" :aria-busy="updateInstalling" @click="installUpdate">{{ updateInstalling ? '正在更新，请稍候…' : '立即更新' }}</button>
       <span v-if="!latestUpdateStatus?.canAutoUpdate" class="update-manual">当前运行方式不支持网页更新，请运行 <code>sui-copilot update</code> 并重启程序。</span>
       <span v-if="updateInstallMessage || latestUpdateStatus?.updateError" class="update-error" role="alert">{{ updateInstallMessage || latestUpdateStatus?.updateError }}</span>
     </div>
@@ -1015,219 +1055,400 @@ onUnmounted(() => {
   <div class="shell">
     <Teleport to="body">
       <div class="floating-feedback" role="status"><Transition name="time-fade"><span v-if="floatingFeedback">{{ floatingFeedback }}</span></Transition></div>
+      <div class="app-message-region" aria-live="polite">
+        <Transition name="toast">
+          <div v-if="message" class="app-message" :class="`app-message-${messageKind}`">
+            <p>{{ message }}</p>
+            <button type="button" class="ghost compact-action" aria-label="关闭提示" @click="clearMessage">关闭</button>
+          </div>
+        </Transition>
+      </div>
     </Teleport>
-    <header>
+
+    <header class="app-header">
       <div class="brand">
         <div class="brand-meta">
           <p class="eyebrow">SUI COPILOT</p>
-          <button type="button" class="app-version" :disabled="updateChecking || updateInstalling" :aria-busy="updateChecking" :aria-label="`当前版本 ${appVersion}，检查更新`" @click="checkUpdate">
+          <button type="button" class="app-version" :disabled="updateChecking || updateInstalling" :aria-busy="updateChecking" :aria-label="`当前版本 ${appVersion}，检查更新`" title="检查更新" @click="checkUpdate">
             <span class="version-label">{{ appVersion }}</span>
-            <svg v-if="updateChecking" class="version-spinner" viewBox="0 0 24 24" aria-hidden="true"><path d="M20 7v5h-5M4 17v-5h5M6.1 7a7 7 0 0 1 11.6-1L20 9M4 15l2.3 3A7 7 0 0 0 17.9 17" /></svg>
+            <span v-if="updateChecking" class="spinner version-spinner" aria-hidden="true"></span>
           </button>
         </div>
         <h1>随手记记账助手</h1>
       </div>
-      <div class="header-actions"><span class="pill">单用户</span><button class="secondary config-trigger" @click="openSettings">配置</button></div>
+      <div class="header-actions">
+        <button type="button" class="secondary config-trigger" @click="openSettings">配置</button>
+      </div>
     </header>
-    <div v-if="suiLoginRequired || suiSessionState === 'unavailable'" class="sui-session-banner">
+
+    <div v-if="suiLoginRequired || suiSessionState === 'unavailable'" class="sui-session-banner" :class="suiLoginRequired ? 'banner-warning' : 'banner-muted'">
       <p role="status">{{ suiSessionLabel }}</p>
-      <button v-if="suiLoginRequired" type="button" :disabled="suiSessionChecking" @click="suiLoginOpen = true">{{ suiSessionState === 'sui_session_not_configured' ? '登录随手记' : '重新登录' }}</button>
-      <button v-else type="button" class="secondary" :disabled="suiSessionChecking" @click="checkSuiSession">检查连接</button>
+      <button v-if="suiLoginRequired" type="button" class="compact-action" :disabled="suiSessionChecking" @click="suiLoginOpen = true">{{ suiSessionState === 'sui_session_not_configured' ? '登录随手记' : '重新登录' }}</button>
+      <button v-else type="button" class="secondary compact-action" :disabled="suiSessionChecking" @click="checkSuiSession">检查连接</button>
     </div>
     <SuiLoginDialog v-if="suiLoginOpen" @close="suiLoginOpen = false" @authenticated="onSuiLogin" />
+
     <Teleport to="body">
-      <div v-if="settingsOpen" class="config-overlay">
-        <section class="card config-dialog" role="dialog" aria-modal="true" aria-labelledby="config-title">
-          <div class="section-title">
+      <div v-if="settingsOpen" class="modal-overlay config-overlay">
+        <section v-focus tabindex="-1" class="card modal config-dialog" role="dialog" aria-modal="true" aria-labelledby="config-title">
+          <div class="modal-header">
             <h2 id="config-title">配置</h2>
-            <button type="button" class="close-action" aria-label="关闭配置" title="关闭" @click="settingsOpen = false"><svg viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path d="M6 6l12 12M18 6L6 18" /></svg></button>
+            <button type="button" class="ghost compact-action" aria-label="关闭配置" @click="settingsOpen = false">关闭</button>
           </div>
           <nav class="config-tabs" aria-label="配置页面">
             <button type="button" aria-controls="general-settings" :aria-pressed="settingsTab === 'general'" @click="settingsTab = 'general'">常规配置</button>
             <button type="button" aria-controls="integration-settings" :aria-pressed="settingsTab === 'integrations'" @click="settingsTab = 'integrations'">接口接入</button>
           </nav>
-          <div v-show="settingsTab === 'general'" id="general-settings" class="general-settings">
-            <section class="config-group" aria-labelledby="ledger-settings-title">
-              <h3 id="ledger-settings-title" class="config-group-title">随手记账号与账簿</h3>
-              <div class="config-account-row">
-                <div class="config-account-status">
-                  <span class="field-label">随手记账号</span>
-                  <p class="field-hint" :class="{ 'session-connected': suiSessionState === 'authenticated' && !suiSessionChecking }" role="status">{{ suiSessionState === 'authenticated' && !suiSessionChecking ? '已登录' : suiSessionLabel }}</p>
-                </div>
-                <div class="sui-session-actions">
-                  <button type="button" class="secondary compact-action" :disabled="suiSessionChecking" @click="checkSuiSession">检查连接</button>
-                  <button type="button" class="secondary compact-action" :disabled="suiSessionChecking" @click="suiLoginOpen = true">{{ suiSessionState === 'sui_session_not_configured' || suiSessionState === 'unavailable' ? '登录随手记' : '重新登录' }}</button>
-                </div>
-              </div>
-              <div class="form-field">
-                <label for="target-book" class="field-label">目标账簿</label>
-                <div class="config-book-controls">
-                  <select id="target-book" v-model="settingsForm.sui_book_name" :disabled="!books.length" @change="selectBook">
-                    <option value="" disabled>{{ books.length ? '请选择账簿' : '请先同步账簿' }}</option>
-                    <option v-for="(book, index) in books" :key="`${book.name}-${index}`" :value="book.name">{{ book.name }}{{ book.current ? '（当前）' : '' }}</option>
-                  </select>
-                  <button type="button" class="secondary config-control" :disabled="settingsBusy || suiLoginRequired" @click="syncBooks">同步账簿列表</button>
-                  <button type="button" class="secondary config-control" :disabled="settingsBusy || suiLoginRequired || !books.some(book => book.name === settingsForm.sui_book_name)" @click="syncSelectedBook">同步当前账簿分类</button>
-                </div>
-                <p v-if="suiSessionState === 'authenticated' && books.length && !ledgerReady" class="field-hint" role="status">请确认目标账簿，再同步当前账簿分类。</p>
-              </div>
-              <div v-if="syncedMetadata" class="synced-data">
-                <div class="metadata-heading">
-                  <button type="button" class="metadata-disclosure" :aria-label="settingsMetadataExpanded ? '收起账本资料' : '展开账本资料'" :aria-expanded="settingsMetadataExpanded" @click="toggleSettingsMetadataExpanded"><span class="toggle-chevron" :class="{ expanded: settingsMetadataExpanded }" aria-hidden="true"></span></button>
-                  <div>
-                    <h4>已同步账簿资料</h4>
-                    <div class="metadata-sync-info">
-                      <span class="field-hint">共 {{ books.length }} 个账本 · 账本资料同步于 <Transition name="time-fade" mode="out-in"><span :key="syncedMetadata.fetchedAt" class="synced-time">{{ formatBrowserDateTime(syncedMetadata.fetchedAt) }}</span></Transition></span>
-                      <span class="field-hint">当前账簿：{{ syncedMetadata.currentBook.name }}<template v-if="booksUpdatedAt"> · 账本列表同步于 <Transition name="time-fade" mode="out-in"><span :key="booksUpdatedAt" class="synced-time">{{ formatBrowserDateTime(booksUpdatedAt) }}</span></Transition></template></span>
-                    </div>
+          <div class="modal-body">
+            <div v-show="settingsTab === 'general'" id="general-settings" class="general-settings">
+              <section class="config-group" aria-labelledby="ledger-settings-title">
+                <h3 id="ledger-settings-title" class="config-group-title">随手记账号与账簿</h3>
+                <div class="config-account-row">
+                  <div class="config-account-status">
+                    <span class="field-label">随手记账号</span>
+                    <span class="session-status" :class="`session-status-${suiSessionTone}`" role="status"><span class="status-dot" aria-hidden="true"></span>{{ suiSessionState === 'authenticated' && !suiSessionChecking ? '已登录' : suiSessionLabel }}</span>
+                  </div>
+                  <div class="sui-session-actions">
+                    <button type="button" class="secondary compact-action" :disabled="suiSessionChecking" @click="checkSuiSession">检查连接</button>
+                    <button type="button" class="secondary compact-action" :disabled="suiSessionChecking" @click="suiLoginOpen = true">{{ suiSessionState === 'sui_session_not_configured' || suiSessionState === 'unavailable' ? '登录随手记' : '重新登录' }}</button>
                   </div>
                 </div>
-                <template v-if="settingsMetadataExpanded">
-                  <div class="category-columns">
-                    <div><h4>支出分类（{{ syncedMetadata.categories.expense.length }}）</h4><p class="field-hint">一级分类仅用于分组，记账必须选择二级分类。</p><div class="category-tree"><div v-for="group in expenseCategoryGroups" :key="`expense-group-${group.parent.id}`" class="category-group"><div class="category-parent" :class="{ 'category-leaf': isLeafCategory(group.parent) }"><span>{{ group.parent.name }}</span><small>{{ isLeafCategory(group.parent) ? '二级分类' : '一级分类（不可直接记账）' }}</small></div><ul v-if="group.children.length" class="category-children"><li v-for="item in group.children" :key="`expense-${item.id}`" class="category-child"><span>↳ {{ item.name }}</span><small>二级分类</small></li></ul></div></div></div>
-                    <div><h4>收入分类（{{ syncedMetadata.categories.income.length }}）</h4><p class="field-hint">一级分类仅用于分组，记账必须选择二级分类。</p><div class="category-tree"><div v-for="group in incomeCategoryGroups" :key="`income-group-${group.parent.id}`" class="category-group"><div class="category-parent" :class="{ 'category-leaf': isLeafCategory(group.parent) }"><span>{{ group.parent.name }}</span><small>{{ isLeafCategory(group.parent) ? '二级分类' : '一级分类（不可直接记账）' }}</small></div><ul v-if="group.children.length" class="category-children"><li v-for="item in group.children" :key="`income-${item.id}`" class="category-child"><span>↳ {{ item.name }}</span><small>二级分类</small></li></ul></div></div></div>
-                  </div>
-                  <div class="metadata-extra-columns"><div><h4>商家（{{ syncedMetadata.stores.length }}）</h4><ul><li v-for="item in syncedMetadata.stores" :key="`store-${item.id}`">{{ item.name }}</li></ul></div><div><h4>账户（{{ syncedMetadata.accounts.length }}）</h4><ul><li v-for="item in syncedMetadata.accounts" :key="`account-${item.id}`">{{ item.name }}</li></ul></div><div><h4>项目（{{ syncedMetadata.projects.length }}）</h4><ul><li v-for="item in syncedMetadata.projects" :key="`project-${item.id}`">{{ item.name }}</li></ul></div><div><h4>成员（{{ syncedMetadata.members.length }}）</h4><ul><li v-for="item in syncedMetadata.members" :key="`member-${item.id}`">{{ item.name }}</li></ul></div></div>
-                </template>
-              </div>
-            </section>
-
-            <section class="config-group" aria-labelledby="model-settings-title">
-              <h3 id="model-settings-title" class="config-group-title">AI 解析</h3>
-              <div class="form-grid">
-                <label class="form-field">
-                  <span class="field-label">AI 服务商</span>
-                  <select v-model="settingsForm.llm_provider" @change="changeProvider">
-                    <option value="openai">OpenAI</option>
-                    <option value="openrouter">OpenRouter</option>
-                    <option value="custom">自定义（OpenAI-compatible）</option>
-                  </select>
-                </label>
-                <label v-if="customProvider" class="form-field">
-                  <span class="field-label">模型服务地址</span>
-                  <input v-model="settingsForm.llm_base_url" type="url" placeholder="例如：https://example.com/v1">
-                  <span class="field-hint">解析时追加 /chat/completions，同步模型时追加 /models。</span>
-                </label>
-                <div v-else class="form-field">
-                  <span class="field-label">模型服务地址</span>
-                  <code class="config-readonly">{{ providerBaseURL }}</code>
-                </div>
-                <label class="form-field">
-                  <span class="field-label">模型服务 API Key</span>
-                  <input v-model="secretForm.llm_api_key" type="password" autocomplete="new-password" placeholder="留空保持原值">
-                  <span class="field-hint">{{ providerLabel }} 当前状态：{{ secretStatus.llm_api_key ? '已配置' : '未配置' }}</span>
-                </label>
-                <div class="form-field model-picker">
-                  <div class="field-label-row">
-                    <label class="field-label" for="llm-model">模型</label>
-                    <button type="button" class="link model-sync-link" :disabled="settingsBusy" @click="refreshModels">同步模型列表</button>
-                  </div>
-                  <div class="model-input-wrap">
-                    <input id="llm-model" v-model="modelInput" type="search" @focus="beginModelSearch" @blur="closeModelSearch" placeholder="输入模型 ID，或同步后搜索">
-                    <div v-if="modelPickerActive && modelMatches.length" class="model-hints">
-                      <button v-for="model in modelMatches" :key="model.id" type="button" class="model-hint" @mousedown.prevent @click="chooseModel(model)"><span>{{ model.name || model.id }}</span><small>{{ model.id }}</small></button>
-                    </div>
-                  </div>
-                  <span v-if="models.length" class="field-hint">已保存模型列表，共 {{ models.length }} 个模型{{ modelCatalogUpdatedAt ? ` · 同步于 ${formatBrowserDateTime(modelCatalogUpdatedAt)}` : '' }}</span>
-                  <p v-if="modelPickerActive && modelQuery && models.length && !modelMatches.length" class="field-hint">没有匹配的模型。</p>
-                </div>
-                <div class="form-field prompt-editor full-width">
-                  <div class="field-label-row">
-                    <label for="llm-prompt" class="field-label">AI 解析补充 prompt</label>
-                    <button type="button" class="link model-sync-link" :disabled="basePromptBusy" @click="toggleBasePrompt">{{ basePromptOpen ? '收起基础 prompt' : '预览基础 prompt' }}</button>
-                  </div>
-                  <textarea id="llm-prompt" v-model="settingsForm.llm_prompt" rows="3" placeholder="例如：备注保留原始地点和同行人。"></textarea>
-                  <div v-if="basePromptOpen" class="prompt-preview"><div class="prompt-preview-title">基础 prompt · 只读</div><pre>{{ basePrompt }}</pre></div>
-                  <p v-if="basePromptMessage" class="field-hint prompt-preview-error">{{ basePromptMessage }}</p>
-                </div>
-              </div>
-            </section>
-
-            <section class="config-group" aria-labelledby="records-settings-title">
-              <h3 id="records-settings-title" class="config-group-title">本地记录</h3>
-              <div class="form-grid">
-                <label class="form-field">
-                  <span class="field-label">已入账记录保留时限</span>
-                  <select v-model="settingsForm.cleanup_retention_days" :disabled="settingsBusy || cleanupBusy">
-                    <option v-for="option in cleanupRetentionOptions" :key="option.value" :value="option.value">{{ option.label }}</option>
-                  </select>
-                  <span class="field-hint">每天自动清理超过保留时限的已入账记录。</span>
-                </label>
                 <div class="form-field">
-                  <span class="field-label">本地记录清理</span>
-                  <div><button type="button" class="secondary config-control" :disabled="settingsBusy || cleanupBusy" @click="cleanupEntries">{{ cleanupBusy ? '清理中…' : '立即清理已过期记录' }}</button></div>
-                  <p class="field-hint">按已保存的保留时限清理，并回收 SQLite 空间。</p>
+                  <label for="target-book" class="field-label">目标账簿</label>
+                  <div class="config-book-controls">
+                    <select id="target-book" v-model="settingsForm.sui_book_name" :disabled="!books.length" @change="selectBook">
+                      <option value="" disabled>{{ books.length ? '请选择账簿' : '请先同步账簿' }}</option>
+                      <option v-for="(book, index) in books" :key="`${book.name}-${index}`" :value="book.name">{{ book.name }}{{ book.current ? '（当前）' : '' }}</option>
+                    </select>
+                    <button type="button" class="secondary config-control" :disabled="settingsBusy || suiLoginRequired" @click="syncBooks">同步账簿列表</button>
+                    <button type="button" class="secondary config-control" :disabled="settingsBusy || suiLoginRequired || !books.some(book => book.name === settingsForm.sui_book_name)" @click="syncSelectedBook">同步当前账簿分类</button>
+                  </div>
+                  <p v-if="suiSessionState === 'authenticated' && books.length && !ledgerReady" class="field-hint field-hint-warning" role="status">请确认目标账簿，再同步当前账簿分类。</p>
                 </div>
-              </div>
-            </section>
-            <div class="config-footer">
-              <p v-if="settingsMessage" class="notice" :class="`notice-${settingsMessageKind}`" role="status">{{ settingsMessage }}</p>
-              <button type="button" :disabled="settingsBusy" @click="saveSettings">保存配置</button>
+                <LedgerMetadata v-if="syncedMetadata" class="synced-data" title="已同步账簿资料" :level="4" :metadata="syncedMetadata" :book-count="books.length" :books-updated-at="booksUpdatedAt" />
+              </section>
+
+              <section class="config-group" aria-labelledby="model-settings-title">
+                <h3 id="model-settings-title" class="config-group-title">AI 解析</h3>
+                <div class="form-grid">
+                  <label class="form-field">
+                    <span class="field-label">AI 服务商</span>
+                    <select v-model="settingsForm.llm_provider" @change="changeProvider">
+                      <option value="openai">OpenAI</option>
+                      <option value="openrouter">OpenRouter</option>
+                      <option value="custom">自定义（OpenAI-compatible）</option>
+                    </select>
+                  </label>
+                  <label v-if="customProvider" class="form-field">
+                    <span class="field-label">模型服务地址</span>
+                    <input v-model="settingsForm.llm_base_url" type="url" placeholder="例如：https://example.com/v1">
+                    <span class="field-hint">解析时追加 /chat/completions，同步模型时追加 /models。</span>
+                  </label>
+                  <div v-else class="form-field">
+                    <span class="field-label">模型服务地址</span>
+                    <code class="config-readonly">{{ providerBaseURL }}</code>
+                  </div>
+                  <label class="form-field">
+                    <span class="field-label">模型服务 API Key</span>
+                    <input v-model="secretForm.llm_api_key" type="password" autocomplete="new-password" placeholder="留空保持原值">
+                    <span class="field-hint">{{ providerLabel }} 当前状态：{{ secretStatus.llm_api_key ? '已配置' : '未配置' }}</span>
+                  </label>
+                  <div class="form-field model-picker">
+                    <div class="field-label-row">
+                      <label class="field-label" for="llm-model">模型</label>
+                      <button type="button" class="link" :disabled="settingsBusy" @click="refreshModels">同步模型列表</button>
+                    </div>
+                    <div class="model-input-wrap">
+                      <input id="llm-model" v-model="modelInput" type="search" autocomplete="off" placeholder="输入模型 ID，或同步后搜索" @focus="beginModelSearch" @blur="closeModelSearch" @keydown.esc="dismissModelSearch">
+                      <div v-if="modelPickerActive && modelMatches.length" class="model-hints">
+                        <button v-for="model in modelMatches" :key="model.id" type="button" class="model-hint" @mousedown.prevent @click="chooseModel(model)"><span>{{ model.name || model.id }}</span><small>{{ model.id }}</small></button>
+                      </div>
+                    </div>
+                    <span v-if="models.length" class="field-hint">已保存模型列表，共 {{ models.length }} 个模型{{ modelCatalogUpdatedAt ? ` · 同步于 ${formatBrowserDateTime(modelCatalogUpdatedAt)}` : '' }}</span>
+                    <p v-if="modelPickerActive && modelQuery && models.length && !modelMatches.length" class="field-hint">没有匹配的模型。</p>
+                  </div>
+                  <div class="form-field full-width">
+                    <div class="field-label-row">
+                      <label for="llm-prompt" class="field-label">AI 解析补充 prompt</label>
+                      <button type="button" class="link" :disabled="basePromptBusy" @click="toggleBasePrompt">{{ basePromptOpen ? '收起基础 prompt' : '预览基础 prompt' }}</button>
+                    </div>
+                    <textarea id="llm-prompt" v-model="settingsForm.llm_prompt" rows="3" placeholder="例如：备注保留原始地点和同行人。"></textarea>
+                    <div v-if="basePromptOpen" class="code-panel"><div class="code-panel-title">基础 prompt · 只读</div><pre>{{ basePrompt }}</pre></div>
+                    <p v-if="basePromptMessage" class="field-hint field-hint-error">{{ basePromptMessage }}</p>
+                  </div>
+                </div>
+              </section>
+
+              <section class="config-group" aria-labelledby="records-settings-title">
+                <h3 id="records-settings-title" class="config-group-title">本地记录</h3>
+                <div class="form-grid">
+                  <label class="form-field">
+                    <span class="field-label">已入账记录保留时限</span>
+                    <select v-model="settingsForm.cleanup_retention_days" :disabled="settingsBusy || cleanupBusy">
+                      <option v-for="option in cleanupRetentionOptions" :key="option.value" :value="option.value">{{ option.label }}</option>
+                    </select>
+                    <span class="field-hint">每天自动清理超过保留时限的已入账记录。</span>
+                  </label>
+                  <div class="form-field">
+                    <span class="field-label">本地记录清理</span>
+                    <div><button type="button" class="secondary config-control" :disabled="settingsBusy || cleanupBusy" @click="cleanupEntries">{{ cleanupBusy ? '清理中…' : '立即清理已过期记录' }}</button></div>
+                    <p class="field-hint">按已保存的保留时限清理，并回收 SQLite 空间。</p>
+                  </div>
+                </div>
+              </section>
+            </div>
+            <IntegrationSettings v-show="settingsTab === 'integrations'" id="integration-settings" />
+          </div>
+          <div v-show="settingsTab === 'general'" class="modal-footer">
+            <p v-if="settingsMessage" class="notice" :class="`notice-${settingsMessageKind}`" role="status">{{ settingsMessage }}</p>
+            <button type="button" :disabled="settingsBusy" @click="saveSettings">保存配置</button>
+          </div>
+        </section>
+      </div>
+    </Teleport>
+
+    <Teleport to="body">
+      <div v-if="debugEnabled && submitPreviewData" class="modal-overlay submit-preview-overlay" @click.self="closeSubmitPreview">
+        <section class="card modal submit-preview-dialog" role="dialog" aria-modal="true" aria-labelledby="submit-preview-title">
+          <div class="modal-header">
+            <div>
+              <h2 id="submit-preview-title">提交预览 · Debug</h2>
+              <p class="hint">仅预览不会自动提交；可修改请求参数后点击“直接提交”。</p>
             </div>
           </div>
-          <IntegrationSettings v-show="settingsTab === 'integrations'" id="integration-settings" />
+          <div class="modal-body submit-preview-body">
+            <label>Method<input v-model="submitPreviewData.method" :disabled="submitPreviewBusy"></label>
+            <label>URL<input v-model="submitPreviewData.url" :disabled="submitPreviewBusy"></label>
+            <label>Headers<textarea v-model="submitPreviewHeaders" class="mono" rows="5" :disabled="submitPreviewBusy"></textarea><span class="field-hint">JSON 对象；Cookie/Authorization 由后台保护，不接受前台覆盖。</span></label>
+            <label>Payload<textarea v-model="submitPreviewData.payload" class="mono" rows="8" :disabled="submitPreviewBusy"></textarea></label>
+            <div v-if="suiLoginRequired" class="sui-session-actions"><button type="button" class="secondary" :disabled="suiSessionChecking" @click="suiLoginOpen = true">登录随手记</button></div>
+            <div v-if="submitPreviewResult" class="code-panel"><div class="code-panel-title">随手记返回</div><pre>{{ submitPreviewResultText }}</pre></div>
+          </div>
+          <div class="modal-footer">
+            <button type="button" class="secondary" :disabled="submitPreviewBusy" @click="closeSubmitPreview">关闭</button>
+            <button type="button" :disabled="submitPreviewBusy" @click="executeSubmitPreview">{{ submitPreviewBusy ? '提交中…' : '直接提交' }}</button>
+          </div>
         </section>
       </div>
     </Teleport>
+
     <Teleport to="body">
-      <div v-if="debugEnabled && submitPreviewData" class="submit-preview-overlay" @click.self="closeSubmitPreview">
-        <section class="card submit-preview-dialog" role="dialog" aria-modal="true" aria-labelledby="submit-preview-title">
-          <div class="section-title"><div><h2 id="submit-preview-title">提交预览 · Debug</h2><p class="hint">仅预览不会自动提交；可修改请求参数后点击“直接提交”。</p></div><button class="link" @click="closeSubmitPreview">关闭</button></div>
-          <label>Method<input v-model="submitPreviewData.method" :disabled="submitPreviewBusy"></label>
-          <label>URL<input v-model="submitPreviewData.url" :disabled="submitPreviewBusy"></label>
-          <label>Headers<textarea v-model="submitPreviewHeaders" rows="5" :disabled="submitPreviewBusy"></textarea><span class="field-hint">JSON 对象；Cookie/Authorization 由后台保护，不接受前台覆盖。</span></label>
-          <label>Payload<textarea v-model="submitPreviewData.payload" rows="8" :disabled="submitPreviewBusy"></textarea></label>
-          <div class="actions submit-preview-actions"><button :disabled="submitPreviewBusy" @click="executeSubmitPreview">{{ submitPreviewBusy ? '提交中…' : '直接提交' }}</button><button class="secondary" :disabled="submitPreviewBusy" @click="closeSubmitPreview">关闭</button></div>
-          <div v-if="suiLoginRequired" class="sui-session-actions"><button type="button" class="secondary" :disabled="suiSessionChecking" @click="suiLoginOpen = true">登录随手记</button></div>
-          <div v-if="submitPreviewResult" class="submit-response"><div class="submit-preview-title">随手记返回</div><pre>{{ submitPreviewResultText }}</pre></div>
-        </section>
-      </div>
-    </Teleport>
-    <Teleport to="body">
-      <div v-if="interruptConfirmOpen" class="confirm-overlay" @click.self="closeInterruptConfirm">
+      <div v-if="interruptConfirmOpen" class="modal-overlay confirm-overlay" @click.self="closeInterruptConfirm">
         <section class="card confirm-dialog" role="dialog" aria-modal="true" aria-labelledby="interrupt-confirm-title">
-          <div class="section-title"><div><h2 id="interrupt-confirm-title">{{ interruptLabel }}</h2><p class="hint">后续记录会继续按顺序处理。</p></div><button class="link" :disabled="busy" @click="closeInterruptConfirm">关闭</button></div>
-          <p class="confirm-message">中断记录 #{{ selected?.id }} 后，{{ selected?.bookId ? '可以检查草稿后手动提交。' : '可以重新解析。' }}</p>
-          <div class="actions confirm-actions"><button class="secondary" :disabled="busy" @click="closeInterruptConfirm">取消</button><button class="danger-action" :disabled="busy" @click="confirmInterruptProcessing">{{ busy ? '中断中…' : interruptLabel }}</button></div>
+          <h2 id="interrupt-confirm-title">{{ interruptLabel }}</h2>
+          <p class="confirm-message">中断记录 #{{ selected?.id }} 后，{{ selected?.bookId ? '可以检查草稿后手动提交。' : '可以重新解析。' }}后续记录会继续按顺序处理。</p>
+          <div class="confirm-actions">
+            <button v-focus type="button" class="secondary" :disabled="busy" @click="closeInterruptConfirm">取消</button>
+            <button type="button" class="danger-action" :disabled="busy" @click="confirmInterruptProcessing">{{ busy ? '中断中…' : interruptLabel }}</button>
+          </div>
         </section>
       </div>
     </Teleport>
     <Teleport to="body">
-      <div v-if="resolveOpen" class="confirm-overlay" @click.self="closeResolve">
+      <div v-if="resolveOpen" class="modal-overlay confirm-overlay" @click.self="closeResolve">
         <section class="card confirm-dialog" role="dialog" aria-modal="true" aria-labelledby="resolve-title">
-          <div class="section-title"><div><h2 id="resolve-title">人工处理待核对记录</h2><p class="hint">先在随手记流水里核对这一笔是否已入账。</p></div><button class="link" :disabled="resolveBusy" @click="closeResolve">关闭</button></div>
+          <h2 id="resolve-title">人工处理待核对记录</h2>
+          <p class="hint">先在随手记流水里核对这一笔是否已入账。</p>
           <p class="confirm-message">确定记录 #{{ selected?.id }} 的实际结果是「{{ resolveResult === 'committed' ? '已入账' : '未入账' }}」吗？</p>
           <label class="form-field">备注<input v-model="resolveNote" type="text" placeholder="可选；记录核对依据，例如“随手记流水已确认存在”" :disabled="resolveBusy"></label>
-          <div class="actions confirm-actions"><button class="secondary" :disabled="resolveBusy" @click="closeResolve">取消</button><button :disabled="resolveBusy" @click="confirmResolve">{{ resolveBusy ? '处理中…' : '确认结果' }}</button></div>
+          <div class="confirm-actions">
+            <button v-focus type="button" class="secondary" :disabled="resolveBusy" @click="closeResolve">取消</button>
+            <button type="button" :disabled="resolveBusy" @click="confirmResolve">{{ resolveBusy ? '处理中…' : '确认结果' }}</button>
+          </div>
         </section>
       </div>
     </Teleport>
     <Teleport to="body">
-      <div v-if="deleteConfirmOpen" class="confirm-overlay" @click.self="closeDeleteConfirm">
+      <div v-if="deleteConfirmOpen" class="modal-overlay confirm-overlay" @click.self="closeDeleteConfirm">
         <section class="card confirm-dialog" role="dialog" aria-modal="true" aria-labelledby="delete-confirm-title">
-          <div class="section-title"><div><h2 id="delete-confirm-title">删除记录</h2><p class="hint">删除后不可恢复。</p></div><button class="link" :disabled="busy" @click="closeDeleteConfirm">关闭</button></div>
-          <p class="confirm-message">确定删除记录 #{{ selected?.id }}？</p>
-          <div class="actions confirm-actions"><button class="secondary" :disabled="busy" @click="closeDeleteConfirm">取消</button><button class="danger-action" :disabled="busy" @click="confirmDeleteEntry">删除记录</button></div>
+          <h2 id="delete-confirm-title">删除记录</h2>
+          <p class="confirm-message">确定删除记录 #{{ selected?.id }}？删除后不可恢复。</p>
+          <div class="confirm-actions">
+            <button v-focus type="button" class="secondary" :disabled="busy" @click="closeDeleteConfirm">取消</button>
+            <button type="button" class="danger-action" :disabled="busy" @click="confirmDeleteEntry">删除记录</button>
+          </div>
         </section>
       </div>
     </Teleport>
-    <section class="card composer"><label for="input">{{ editing ? '修改一笔' : '记一笔' }}</label><textarea id="input" v-model="text" placeholder="例如：今天中午在餐馆吃饭 35 元"></textarea><div class="actions"><span class="hint">{{ editing ? `正在修改记录 #${editingEntry?.id}；提交后会重新进入后台解析` : ledgerReady ? `点击提交后先保存为待解析，后台按“${syncedMetadata?.currentBook.name}”的账本资料处理` : '点击提交后会先保存为待解析；后台解析需要当前账簿分类资料' }}</span><button v-if="editing" class="secondary" :disabled="busy" @click="exitEdit">退出修改</button><button :disabled="busy || !text.trim()" @click="submit">{{ busy ? '提交中…' : '提交' }}</button></div></section>
-    <p v-if="message" class="notice" role="status" aria-live="polite">{{ message }}</p>
-    <div class="layout"><section class="card"><div class="section-title record-section-title"><div class="record-heading"><h2>记录</h2><button type="button" class="icon-action reconcile-button" :disabled="refreshBusy" aria-label="刷新并核对" title="刷新并核对" @click="refreshAndReconcile"><svg viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path d="M3 12a9 9 0 0 1 15-6.7L21 8" /><path d="M21 3v5h-5" /><path d="M21 12a9 9 0 0 1-15 6.7L3 16" /><path d="M3 21v-5h5" /></svg></button><p class="field-hint">右键记录可修改原草稿</p></div><div class="entry-list-actions"><div class="record-filter" role="group" aria-label="记录筛选"><button type="button" :class="{ active: !manualOnly }" :aria-pressed="!manualOnly" @click="manualOnly = false">全部</button><button type="button" :class="{ active: manualOnly }" :aria-pressed="manualOnly" @click="manualOnly = true">待处理</button></div></div></div><p v-if="!visibleEntries.length" class="empty">{{ manualOnly ? '没有需要手动确认的记录。' : '还没有记录。' }}</p><button v-for="entry in visibleEntries" :key="entry.id" class="entry-row" :class="{ active: selected?.id === entry.id }" :disabled="busy" @click="submitFeedbackState = 'idle'; openEntry(entry)" @contextmenu.prevent="!busy && editEntry(entry)"><span><strong>#{{ entry.id }}</strong> {{ entry.inputText }}</span><span class="state" :class="stateClass(entry.state)">{{ entryStateLabel(entry) }}</span></button></section>
-      <section ref="detailElement" class="card detail" :class="{ 'detail-closing': detailClosing, 'detail-feedback-active': submitFeedbackState !== 'idle' }"><template v-if="selected && (selectedState === 'queued' || selectedState === 'processing')"><div class="section-title"><h2>记录 #{{ selected.id }}</h2><span class="state" :class="stateClass(selectedState)">{{ selectedStateLabel }}</span></div><div class="processing-panel">
-        <p v-if="selected.bookId">{{ selectedState === 'queued' ? '结构化账目已保存，等待校验。' : '正在校验记账字段与当前账簿资料。' }}</p>
-        <p v-else>{{ selectedState === 'queued' ? '记录已保存，等待后台解析。' : '后台正在解析这条记录，请稍候。' }}</p>
-        <p class="field-hint">字段明确的记录会自动提交，需要人工确认的记录会在此显示。</p>
-      </div><div v-if="selectedState === 'processing'" class="actions"><button class="danger-action" :disabled="busy" @click="interruptProcessing">{{ busy ? '中断中…' : interruptLabel }}</button></div></template><template v-else-if="selected && draft"><div class="section-title"><h2>记录 #{{ selected.id }}</h2><span class="state" :class="stateClass(selectedState)">{{ selectedStateLabel }}</span></div><label :inert="submitFeedbackState !== 'idle'">类型<select v-model="draft.type" @change="resetCategoryForType"><option value="expense">支出</option><option value="income">收入</option></select></label><label :inert="submitFeedbackState !== 'idle'">日期<input v-model="draft.date"></label><label :inert="submitFeedbackState !== 'idle'">账户<select v-model="draft.accountName" :disabled="!syncedMetadata?.accounts.length"><option value="" disabled>{{ syncedMetadata?.accounts.length ? '请选择账户' : '请先同步当前账簿资料' }}</option><option v-for="item in syncedMetadata?.accounts ?? []" :key="`draft-account-${item.id}`" :value="item.name">{{ item.name }}</option></select></label><label :inert="submitFeedbackState !== 'idle'">金额<input v-model="draft.amount" type="text" inputmode="decimal" autocomplete="off"></label><label :inert="submitFeedbackState !== 'idle'">分类<select v-model="draft.categoryName" :disabled="!categoryOptions.length"><option value="" disabled>{{ categoryOptions.length ? '请选择二级分类' : '请先同步当前账簿分类' }}</option><option v-for="item in categoryOptions" :key="`draft-category-${item.id}`" :value="categoryLabel(item)">{{ categoryLabel(item) }}</option></select></label><label :inert="submitFeedbackState !== 'idle'">商家<select v-model="draft.storeName" :disabled="!syncedMetadata?.stores.length"><option value="">无</option><option v-for="item in syncedMetadata?.stores ?? []" :key="`draft-store-${item.id}`" :value="item.name">{{ item.name }}</option></select></label><label :inert="submitFeedbackState !== 'idle'">项目<select v-model="draft.projectName" :disabled="!syncedMetadata?.projects.length"><option value="">无</option><option v-for="item in syncedMetadata?.projects ?? []" :key="`draft-project-${item.id}`" :value="item.name">{{ item.name }}</option></select></label><label :inert="submitFeedbackState !== 'idle'">成员<select v-model="draft.memberName" :disabled="!syncedMetadata?.members.length"><option value="">无</option><option v-for="item in syncedMetadata?.members ?? []" :key="`draft-member-${item.id}`" :value="item.name">{{ item.name }}</option></select></label><label :inert="submitFeedbackState !== 'idle'">备注<textarea v-model="draft.memo"></textarea></label><div class="actions" :inert="submitFeedbackState !== 'idle'"><button v-if="debugEnabled" class="secondary" :disabled="busy || submitPreviewBusy || !requiredFieldsReady" @click="previewSubmit">{{ submitPreviewBusy ? '生成预览…' : '提交预览' }}</button><button v-if="!selected.bookId" class="secondary" :disabled="busy || !canEditEntryState(selectedState)" @click="reparse">重新解析</button><button :disabled="busy" @click="saveDraft">保存草稿</button><button :disabled="busy" @click="saveAndConfirm">保存并提交</button><div class="danger-zone"><button class="secondary" :disabled="busy" @click="deleteEntry">删除</button></div></div><div v-if="selected.errorMessage && ['rejected', 'uncertain', 'needs_confirmation'].includes(selectedState)" class="error-panel" role="alert"><strong>失败详情</strong><p>{{ selected.errorMessage }}</p><small v-if="selected.errorCode">错误代码：{{ selected.errorCode }}</small></div><div v-if="selectedState === 'uncertain'" class="actions resolve-actions"><span class="field-hint">写入结果未知，可能已入账；请先核对随手记流水，再人工处理。</span><button class="secondary" :disabled="busy || resolveBusy" @click="openResolve('committed')">确认已入账</button><button class="secondary" :disabled="busy || resolveBusy" @click="openResolve('rejected')">确认未入账</button></div></template><p v-else class="empty">选择一条记录查看草稿。</p>
-        <div v-if="selected && suiLoginRequired && isSuiSessionIssue(selected.errorCode)" class="sui-session-actions">
-          <button type="button" class="secondary" :disabled="suiSessionChecking" @click="suiLoginOpen = true">登录随手记</button>
+
+    <section class="card composer" :class="{ 'composer-editing': editing }">
+      <div class="composer-head">
+        <label for="input" class="composer-title">{{ editing ? '修改一笔' : '记一笔' }}</label>
+        <span class="composer-shortcut" aria-hidden="true"><kbd>{{ submitShortcut }}</kbd><kbd>Enter</kbd>提交</span>
+      </div>
+      <textarea id="input" ref="composerInput" v-model="text" aria-describedby="composer-hint" placeholder="例如：今天中午在餐馆吃饭 35 元" @keydown.ctrl.enter.prevent="submit" @keydown.meta.enter.prevent="submit"></textarea>
+      <div class="composer-footer">
+        <p id="composer-hint" class="hint" :class="{ 'hint-warning': !editing && !ledgerReady }">{{ composerHint }}<button v-if="!editing && !ledgerReady" type="button" class="link" @click="openSettings">去配置</button></p>
+        <div class="composer-actions">
+          <button v-if="editing" type="button" class="secondary" :disabled="busy" @click="exitEdit">退出修改</button>
+          <button type="button" :disabled="busy || !text.trim()" @click="submit">{{ busy ? '提交中…' : '提交' }}</button>
+        </div>
+      </div>
+    </section>
+
+    <div class="layout">
+      <section class="card records" aria-labelledby="records-title">
+        <div class="records-head">
+          <div class="records-title">
+            <h2 id="records-title">记录</h2>
+            <button type="button" class="ghost compact-action" :disabled="refreshBusy" title="刷新并核对" @click="refreshAndReconcile">{{ refreshBusy ? '刷新中…' : '刷新' }}</button>
+          </div>
+          <div class="segmented" role="group" aria-label="记录筛选">
+            <button type="button" :aria-pressed="!manualOnly" @click="manualOnly = false">全部</button>
+            <button type="button" :aria-pressed="manualOnly" @click="manualOnly = true">待处理<span v-if="pendingCount" class="count-badge">{{ pendingCount }}</span></button>
+          </div>
+        </div>
+        <div v-if="!entryRows.length" class="empty-state">
+          <p class="empty-title">{{ manualOnly ? '没有需要手动确认的记录。' : '还没有记录。' }}</p>
+          <p class="field-hint">{{ manualOnly ? '需要确认或提交失败的记录会显示在这里。' : '在上方写一句话，例如“今天午饭 35 元”。' }}</p>
+        </div>
+        <ul v-else class="entry-list">
+          <li v-for="row in entryRows" :key="row.entry.id">
+            <button type="button" class="entry-row" :class="{ active: selected?.id === row.entry.id }" :aria-current="selected?.id === row.entry.id ? 'true' : undefined" :disabled="busy" @click="submitFeedbackState = 'idle'; openEntry(row.entry)" @contextmenu.prevent="!busy && editEntry(row.entry)">
+              <span class="entry-main">
+                <span class="entry-text">{{ row.entry.inputText }}</span>
+                <span class="entry-meta">#{{ row.entry.id }}<template v-if="row.time"> · {{ row.time }}</template><template v-if="row.category"> · {{ row.category }}</template></span>
+              </span>
+              <span class="entry-side">
+                <span v-if="row.amount" class="entry-amount" :class="{ 'entry-amount-income': row.income }">{{ row.income ? '+' : '-' }}{{ row.amount }}</span>
+                <span class="state" :class="stateClass(row.entry.state)">{{ entryStateLabel(row.entry) }}</span>
+              </span>
+            </button>
+          </li>
+        </ul>
+      </section>
+
+      <section ref="detailElement" class="card detail" :class="{ 'detail-open': selected, 'detail-closing': detailClosing, 'detail-feedback-active': submitFeedbackState !== 'idle' }" aria-label="记录详情">
+        <template v-if="selected">
+          <div class="detail-header">
+            <div class="detail-title">
+              <h2>记录 #{{ selected.id }}</h2>
+              <span class="state" :class="stateClass(selectedState)">{{ selectedStateLabel }}</span>
+            </div>
+            <button type="button" class="ghost compact-action" :disabled="busy" aria-label="关闭记录编辑器" @click="closeEntryDetail">关闭</button>
+          </div>
+          <div class="detail-source">
+            <p class="detail-source-text">{{ selected.inputText }}</p>
+            <div class="detail-source-meta">
+              <span>{{ selectedMeta }}</span>
+              <button v-if="canEditOriginal" type="button" class="link" :disabled="busy" @click="editSelectedText">修改原文</button>
+            </div>
+          </div>
+
+          <template v-if="selectedState === 'queued' || selectedState === 'processing'">
+            <div class="processing-panel">
+              <p v-if="selected.bookId" class="processing-title">{{ selectedState === 'queued' ? '结构化账目已保存，等待校验。' : '正在校验记账字段与当前账簿资料。' }}</p>
+              <p v-else class="processing-title">{{ selectedState === 'queued' ? '记录已保存，等待后台解析。' : '后台正在解析这条记录，请稍候。' }}</p>
+              <p class="field-hint">字段明确的记录会自动提交，需要人工确认的记录会在此显示。</p>
+            </div>
+            <div v-if="selectedState === 'processing'" class="detail-actions detail-actions-center">
+              <button type="button" class="danger-ghost" :disabled="busy" @click="interruptProcessing">{{ busy ? '中断中…' : interruptLabel }}</button>
+            </div>
+          </template>
+
+          <template v-else-if="draft">
+            <div v-if="selectedState === 'uncertain'" class="callout callout-warning" role="alert">
+              <strong>写入结果未知，可能已入账</strong>
+              <p v-if="selected.errorMessage">{{ selected.errorMessage }}</p>
+              <p>请先核对随手记流水，再人工处理。</p>
+              <small v-if="selected.errorCode">错误代码：{{ selected.errorCode }}</small>
+              <div class="callout-actions">
+                <button type="button" class="secondary compact-action" :disabled="busy || resolveBusy" @click="openResolve('committed')">确认已入账</button>
+                <button type="button" class="secondary compact-action" :disabled="busy || resolveBusy" @click="openResolve('rejected')">确认未入账</button>
+              </div>
+            </div>
+            <div v-else-if="selected.errorMessage && selectedState === 'rejected'" class="callout callout-danger" role="alert">
+              <strong>失败详情</strong>
+              <p>{{ selected.errorMessage }}</p>
+              <small v-if="selected.errorCode">错误代码：{{ selected.errorCode }}</small>
+            </div>
+            <div v-else-if="selected.errorMessage && selectedState === 'needs_confirmation'" class="callout callout-warning">
+              <strong>请核对后提交</strong>
+              <p>{{ selected.errorMessage }}</p>
+            </div>
+
+            <fieldset class="draft-form" :disabled="selectedState === 'committed'" :inert="submitFeedbackState !== 'idle'">
+              <legend class="visually-hidden">记账字段</legend>
+              <div class="field" role="radiogroup" aria-labelledby="draft-type-label">
+                <span id="draft-type-label" class="field-label">类型</span>
+                <div class="segmented type-toggle">
+                  <label><input v-model="draft.type" type="radio" name="draft-type" value="expense" @change="resetCategoryForType"><span>支出</span></label>
+                  <label><input v-model="draft.type" type="radio" name="draft-type" value="income" @change="resetCategoryForType"><span>收入</span></label>
+                </div>
+              </div>
+              <label class="field">
+                <span class="field-label">金额<span class="required" aria-hidden="true">*</span></span>
+                <span class="input-affix"><span aria-hidden="true">¥</span><input v-model="draft.amount" type="text" inputmode="decimal" autocomplete="off" placeholder="0.00"></span>
+              </label>
+              <label class="field">
+                <span class="field-label">分类<span class="required" aria-hidden="true">*</span></span>
+                <select v-model="draft.categoryName" :disabled="!categoryOptions.length">
+                  <option value="" disabled>{{ categoryOptions.length ? '请选择二级分类' : '请先同步当前账簿分类' }}</option>
+                  <option v-for="item in categoryOptions" :key="`draft-category-${item.id}`" :value="categoryLabel(item)">{{ categoryLabel(item) }}</option>
+                </select>
+              </label>
+              <label class="field">
+                <span class="field-label">账户<span class="required" aria-hidden="true">*</span></span>
+                <select v-model="draft.accountName" :disabled="!syncedMetadata?.accounts.length">
+                  <option value="" disabled>{{ syncedMetadata?.accounts.length ? '请选择账户' : '请先同步当前账簿资料' }}</option>
+                  <option v-for="item in syncedMetadata?.accounts ?? []" :key="`draft-account-${item.id}`" :value="item.name">{{ item.name }}</option>
+                </select>
+              </label>
+              <label class="field">
+                <span class="field-label">日期<span class="required" aria-hidden="true">*</span></span>
+                <input v-model="draft.date" autocomplete="off" placeholder="YYYY-MM-DD HH:mm">
+              </label>
+              <label class="field">
+                <span class="field-label">商家</span>
+                <select v-model="draft.storeName" :disabled="!syncedMetadata?.stores.length">
+                  <option value="">无</option>
+                  <option v-for="item in syncedMetadata?.stores ?? []" :key="`draft-store-${item.id}`" :value="item.name">{{ item.name }}</option>
+                </select>
+              </label>
+              <label class="field">
+                <span class="field-label">项目</span>
+                <select v-model="draft.projectName" :disabled="!syncedMetadata?.projects.length">
+                  <option value="">无</option>
+                  <option v-for="item in syncedMetadata?.projects ?? []" :key="`draft-project-${item.id}`" :value="item.name">{{ item.name }}</option>
+                </select>
+              </label>
+              <label class="field">
+                <span class="field-label">成员</span>
+                <select v-model="draft.memberName" :disabled="!syncedMetadata?.members.length">
+                  <option value="">无</option>
+                  <option v-for="item in syncedMetadata?.members ?? []" :key="`draft-member-${item.id}`" :value="item.name">{{ item.name }}</option>
+                </select>
+              </label>
+              <label class="field field-full">
+                <span class="field-label">备注</span>
+                <textarea v-model="draft.memo" rows="2"></textarea>
+              </label>
+            </fieldset>
+
+            <div class="detail-actions" :inert="submitFeedbackState !== 'idle'">
+              <button type="button" class="danger-ghost" :disabled="busy" @click="deleteEntry">删除</button>
+              <div v-if="selectedState !== 'committed'" class="detail-actions-main">
+                <button v-if="debugEnabled" type="button" class="secondary" :disabled="busy || submitPreviewBusy || !requiredFieldsReady" @click="previewSubmit">{{ submitPreviewBusy ? '生成预览…' : '提交预览' }}</button>
+                <button v-if="!selected.bookId" type="button" class="secondary" :disabled="busy || !canEditEntryState(selectedState)" @click="reparse">重新解析</button>
+                <button type="button" class="secondary" :disabled="busy" @click="saveDraft">保存草稿</button>
+                <button type="button" :disabled="busy" @click="saveAndConfirm">保存并提交</button>
+              </div>
+            </div>
+          </template>
+
+          <div v-if="suiLoginRequired && isSuiSessionIssue(selected.errorCode)" class="detail-login">
+            <span class="field-hint">随手记登录已失效，登录后才能继续提交。</span>
+            <button type="button" class="secondary compact-action" :disabled="suiSessionChecking" @click="suiLoginOpen = true">登录随手记</button>
+          </div>
+        </template>
+        <div v-else class="detail-empty">
+          <p class="empty-title">选择一条记录查看草稿。</p>
+          <p class="field-hint">核对 AI 解析出的金额、分类和账户，确认无误后提交到随手记。</p>
         </div>
         <Transition name="submit-feedback-fade">
           <div v-if="submitFeedbackState !== 'idle'" class="submit-feedback-overlay" role="status" aria-live="polite" aria-atomic="true">
             <section class="submit-feedback-card" :class="`submit-feedback-state-${submitFeedbackState}`">
-              <div v-if="submitFeedbackState === 'processing'" class="submit-feedback-spinner" aria-hidden="true"><span></span><span></span><span></span></div>
-              <div v-else-if="submitFeedbackState === 'success'" class="submit-feedback-success-icon" aria-hidden="true"><svg viewBox="0 0 52 52" focusable="false"><path d="M14 27l8 8 17-19" /></svg></div>
-              <div v-else class="submit-feedback-error-icon" aria-hidden="true"><svg viewBox="0 0 24 24" focusable="false"><path d="M6 6l12 12M18 6L6 18" /></svg></div>
+              <span v-if="submitFeedbackState === 'processing'" class="spinner submit-feedback-spinner" aria-hidden="true"></span>
               <strong>{{ submitFeedbackState === 'processing' ? '正在提交，请稍候' : submitFeedbackState === 'success' ? '提交成功' : selectedState === 'uncertain' ? '提交结果待核对' : '提交失败' }}</strong>
               <span class="field-hint">{{ submitFeedbackState === 'processing' ? '正在处理随手记记账请求。' : submitFeedbackState === 'success' ? '已成功记账，编辑窗口即将关闭。' : submitFeedbackError }}</span>
               <button v-if="submitFeedbackState === 'error' && suiLoginRequired" type="button" :disabled="suiSessionChecking" @click="suiLoginOpen = true">登录随手记</button>
@@ -1237,9 +1458,11 @@ onUnmounted(() => {
         </Transition>
       </section>
     </div>
-    <section v-if="syncedMetadata" class="card metadata-card"><div class="section-title metadata-section-title"><div class="metadata-heading"><button type="button" class="metadata-disclosure" :aria-label="pageMetadataExpanded ? '收起账本资料' : '展开账本资料'" :aria-expanded="pageMetadataExpanded" @click="togglePageMetadataExpanded"><span class="toggle-chevron" :class="{ expanded: pageMetadataExpanded }" aria-hidden="true"></span></button><div><h2>账本资料</h2><div class="metadata-sync-info"><span class="field-hint">共 {{ books.length }} 个账本 · 账本资料同步于 <Transition name="time-fade" mode="out-in"><span :key="syncedMetadata.fetchedAt" class="synced-time">{{ formatBrowserDateTime(syncedMetadata.fetchedAt) }}</span></Transition></span><span class="field-hint">当前账簿：{{ syncedMetadata.currentBook.name }}<template v-if="booksUpdatedAt"> · 账本列表同步于 <Transition name="time-fade" mode="out-in"><span :key="booksUpdatedAt" class="synced-time">{{ formatBrowserDateTime(booksUpdatedAt) }}</span></Transition></template></span></div></div></div></div><template v-if="pageMetadataExpanded"><div class="category-columns"><div><h3>支出分类（{{ syncedMetadata.categories.expense.length }}）</h3><p class="field-hint">一级分类仅用于分组，记账必须选择二级分类。</p><div class="category-tree"><div v-for="group in expenseCategoryGroups" :key="`main-expense-group-${group.parent.id}`" class="category-group"><div class="category-parent" :class="{ 'category-leaf': isLeafCategory(group.parent) }"><span>{{ group.parent.name }}</span><small>{{ isLeafCategory(group.parent) ? '二级分类' : '一级分类（不可直接记账）' }}</small></div><ul v-if="group.children.length" class="category-children"><li v-for="item in group.children" :key="`main-expense-${item.id}`" class="category-child"><span>↳ {{ item.name }}</span><small>二级分类</small></li></ul></div></div></div><div><h3>收入分类（{{ syncedMetadata.categories.income.length }}）</h3><p class="field-hint">一级分类仅用于分组，记账必须选择二级分类。</p><div class="category-tree"><div v-for="group in incomeCategoryGroups" :key="`main-income-group-${group.parent.id}`" class="category-group"><div class="category-parent" :class="{ 'category-leaf': isLeafCategory(group.parent) }"><span>{{ group.parent.name }}</span><small>{{ isLeafCategory(group.parent) ? '二级分类' : '一级分类（不可直接记账）' }}</small></div><ul v-if="group.children.length" class="category-children"><li v-for="item in group.children" :key="`main-income-${item.id}`" class="category-child"><span>↳ {{ item.name }}</span><small>二级分类</small></li></ul></div></div></div></div><div class="metadata-extra-columns"><div><h4>商家（{{ syncedMetadata.stores.length }}）</h4><ul><li v-for="item in syncedMetadata.stores" :key="`main-store-${item.id}`">{{ item.name }}</li></ul></div><div><h4>账户（{{ syncedMetadata.accounts.length }}）</h4><ul><li v-for="item in syncedMetadata.accounts" :key="`main-account-${item.id}`">{{ item.name }}</li></ul></div><div><h4>项目（{{ syncedMetadata.projects.length }}）</h4><ul><li v-for="item in syncedMetadata.projects" :key="`main-project-${item.id}`">{{ item.name }}</li></ul></div><div><h4>成员（{{ syncedMetadata.members.length }}）</h4><ul><li v-for="item in syncedMetadata.members" :key="`main-member-${item.id}`">{{ item.name }}</li></ul></div></div><div class="metadata-actions"><button @click="openSettings">重新同步</button></div></template></section>
-    <Teleport to="body">
-      <button v-if="selected" type="button" class="mobile-detail-close" :disabled="busy" aria-label="关闭记录编辑器" @click="closeEntryDetail">关闭</button>
-    </Teleport>
+
+    <section v-if="syncedMetadata" class="card metadata-card">
+      <LedgerMetadata title="账本资料" :level="2" :metadata="syncedMetadata" :book-count="books.length" :books-updated-at="booksUpdatedAt">
+        <button type="button" class="secondary compact-action" @click="openSettings">重新同步</button>
+      </LedgerMetadata>
+    </section>
   </div>
 </template>

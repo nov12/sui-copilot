@@ -27,8 +27,8 @@ async function copy() {
       <select v-if="examples.length > 1" v-model="selected" :aria-label="selectLabel || '示例格式'">
         <option v-for="(example, index) in examples" :key="example.label" :value="index">{{ example.label }}</option>
       </select>
-      <span v-else class="field-hint">{{ examples[0]?.label }}</span>
-      <button type="button" class="secondary compact-action" @click="copy">{{ copyLabel }}</button>
+      <span v-else class="example-label">{{ examples[0]?.label }}</span>
+      <button type="button" class="ghost compact-action" @click="copy">{{ copyLabel }}</button>
     </div>
     <pre tabindex="0"><code>{{ text }}</code></pre>
     <p v-if="feedback" class="field-hint copy-feedback" role="status">{{ feedback }}</p>
@@ -36,9 +36,10 @@ async function copy() {
 </template>
 
 <style scoped>
-.code-example { min-width: 0; padding: 12px; border-radius: 10px; background: #0f172a; }
-.example-controls { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 8px; }
-.example-controls select { width: auto; min-height: 34px; padding: 5px 8px; font-size: .8rem; }
-.code-example pre { margin: 8px 0 0; overflow: auto; font: .8rem/1.55 ui-monospace, SFMono-Regular, Menlo, monospace; }
-.copy-feedback { margin-top: 6px; }
+.code-example { min-width: 0; overflow: hidden; border: 1px solid var(--border); border-radius: var(--radius); background: var(--surface-sunken); }
+.example-controls { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 8px; padding: 6px 6px 6px 12px; border-bottom: 1px solid var(--border); background: rgb(255 255 255 / .02); }
+.example-controls select { width: auto; min-height: 30px; padding: 4px 30px 4px 10px; background-position: right 8px center; font-size: .75rem; }
+.example-label { color: var(--text-muted); font-size: .75rem; }
+.code-example pre { margin: 0; padding: 12px; overflow: auto; color: var(--text-secondary); font: .78rem/1.6 var(--font-mono); }
+.copy-feedback { padding: 0 12px 10px; }
 </style>
